@@ -1,0 +1,9 @@
+services:
+  - type: web
+    name: meetflow-mp3-engine
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: MAX_CONCURRENT_JOBS
+        value: "1"
