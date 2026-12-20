@@ -13,7 +13,7 @@ from fastapi import FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
-app = FastAPI(title="MeetFlow MP3 Engine v2.0")
+app = FastAPI(title="MeetFlow MP3 Engine v2.2")
 
 app.add_middleware(
     CORSMiddleware,
@@ -23,9 +23,14 @@ app.add_middleware(
 )
 
 JOBS: Dict[str, Dict[str, Any]] = {}
+JOB_CONTROLS: Dict[str, Dict[str, Any]] = {}
 MAX_CONCURRENT_JOBS = int(os.environ.get("MAX_CONCURRENT_JOBS", "1"))
 JOB_SEMAPHORE = threading.Semaphore(MAX_CONCURRENT_JOBS)
 API_SECRET = os.environ.get("MEETFLOW_API_KEY", "").strip()
+
+
+class JobCancelled(Exception):
+    pass
 
 
 class JobRequest(BaseModel):
@@ -40,11 +45,37 @@ def _headers(token: str) -> Dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
 
 
-def _retry_call(fn, retries: int = 4, delay: float = 2.0):
+def _check_cancel(job_id: str):
+    ctrl = JOB_CONTROLS.get(job_id)
+    if ctrl and ctrl["cancel"].is_set():
+        raise JobCancelled("Đã huỷ tiến trình theo yêu cầu.")
+
+
+def _kill_job_proc(job_id: str):
+    ctrl = JOB_CONTROLS.get(job_id)
+    if not ctrl:
+        return
+    proc = ctrl.get("proc")
+    if proc and proc.poll() is None:
+        try:
+            proc.terminate()
+            proc.wait(timeout=2)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+
+def _retry_call(fn, retries: int = 4, delay: float = 2.0, job_id: Optional[str] = None):
     last_err = None
     for attempt in range(retries):
+        if job_id:
+            _check_cancel(job_id)
         try:
             return fn()
+        except JobCancelled:
+            raise
         except Exception as e:
             last_err = e
             if attempt < retries - 1:
@@ -57,6 +88,7 @@ def _cleanup_old_jobs():
     stale = [k for k, v in JOBS.items() if now - v.get("created_at", now) > 3600]
     for k in stale:
         JOBS.pop(k, None)
+        JOB_CONTROLS.pop(k, None)
 
 
 def _fmt_dur(sec: float) -> str:
@@ -66,14 +98,14 @@ def _fmt_dur(sec: float) -> str:
     return f"{h}:{m:02d}:{s:02d}" if h > 0 else f"{m:02d}:{s:02d}"
 
 
-def _get_or_create_fallback_folder(token: str, name: str = "Meet_MP3") -> str:
+def _get_or_create_fallback_folder(token: str, name: str = "Meet_MP3", job_id: Optional[str] = None) -> str:
     q = f"name='{name}' and mimeType='application/vnd.google-apps.folder' and trashed=false"
     r = _retry_call(lambda: requests.get(
         "https://www.googleapis.com/drive/v3/files",
         headers=_headers(token),
         params={"q": q, "fields": "files(id)"},
         timeout=30,
-    ))
+    ), job_id=job_id)
     r.raise_for_status()
     files = r.json().get("files", [])
     if files:
@@ -84,7 +116,7 @@ def _get_or_create_fallback_folder(token: str, name: str = "Meet_MP3") -> str:
         headers={**_headers(token), "Content-Type": "application/json"},
         json={"name": name, "mimeType": "application/vnd.google-apps.folder"},
         timeout=30,
-    ))
+    ), job_id=job_id)
     cr.raise_for_status()
     return cr.json()["id"]
 
@@ -165,6 +197,7 @@ def _resumable_upload(
     job: dict,
     part_idx: int,
     total_parts: int,
+    job_id: str,
 ) -> str:
     file_size = os.path.getsize(filepath)
     p_txt = f" (Phần {part_idx + 1}/{total_parts})" if total_parts > 1 else ""
@@ -184,20 +217,21 @@ def _resumable_upload(
             params={"uploadType": "resumable", "supportsAllDrives": "true", "fields": "id"},
             data=json.dumps(body),
             timeout=30,
-        ))
+        ), job_id=job_id)
 
     init_resp = _init_session(parents)
     if init_resp.status_code in (403, 404):
-        fb_id = _get_or_create_fallback_folder(token)
+        fb_id = _get_or_create_fallback_folder(token, job_id=job_id)
         init_resp = _init_session([fb_id])
 
     init_resp.raise_for_status()
     upload_url = init_resp.headers["Location"]
 
-    chunk_size = 4 * 1024 * 1024
+    chunk_size = 2 * 1024 * 1024
     uploaded_bytes = 0
     with open(filepath, "rb") as f:
         while uploaded_bytes < file_size:
+            _check_cancel(job_id)
             chunk = f.read(chunk_size)
             if not chunk:
                 break
@@ -218,7 +252,7 @@ def _resumable_upload(
                     resp.raise_for_status()
                 return resp
 
-            put_resp = _retry_call(_put_chunk, retries=4, delay=2.0)
+            put_resp = _retry_call(_put_chunk, retries=4, delay=2.0, job_id=job_id)
             uploaded_bytes += len(chunk)
             pct_part = uploaded_bytes / max(1, file_size)
             overall = (part_idx + pct_part) / max(1, total_parts)
@@ -236,6 +270,7 @@ def _resumable_upload(
 
 def _worker(job_id: str, req: JobRequest):
     job = JOBS[job_id]
+    ctrl = JOB_CONTROLS[job_id]
     token = req.access_token
     file_id = req.file_id.strip()
     bitrate = req.bitrate if req.bitrate in ("64k", "96k", "128k") else "64k"
@@ -244,11 +279,12 @@ def _worker(job_id: str, req: JobRequest):
     acquired = False
 
     try:
-        # Xếp hàng nếu server đang chạy đủ MAX_CONCURRENT_JOBS
-        if not JOB_SEMAPHORE.acquire(blocking=False):
+        # Chờ lượt trong hàng đợi nhưng vẫn phản hồi nút Huỷ ngay lập tức
+        while not JOB_SEMAPHORE.acquire(timeout=0.5):
+            _check_cancel(job_id)
             job.update(pct=2, stage="⏳ Server đang xử lý video khác trong team, đang chờ lượt...")
-            JOB_SEMAPHORE.acquire()
         acquired = True
+        _check_cancel(job_id)
 
         os.makedirs(work_dir, exist_ok=True)
         job.update(pct=3, stage="🔍 Đang kiểm tra file trên Google Drive...")
@@ -258,7 +294,7 @@ def _worker(job_id: str, req: JobRequest):
             headers=_headers(token),
             params={"fields": "id,name,mimeType,parents,size,videoMediaMetadata", "supportsAllDrives": "true"},
             timeout=30,
-        ))
+        ), job_id=job_id)
         if meta_resp.status_code == 401:
             raise RuntimeError("Phiên đăng nhập Google Drive đã hết hạn. Hãy F5 lại trang Web App.")
         if not meta_resp.ok:
@@ -319,6 +355,7 @@ def _worker(job_id: str, req: JobRequest):
             )
             found_parts = []
             for ename in expected_names:
+                _check_cancel(job_id)
                 ex = _find_existing_mp3(token, ename, parents)
                 if not ex:
                     found_parts = []
@@ -361,11 +398,12 @@ def _worker(job_id: str, req: JobRequest):
             params={"alt": "media", "supportsAllDrives": "true"},
             stream=True,
             timeout=600,
-        )) as dl:
+        ), job_id=job_id) as dl:
             dl.raise_for_status()
             downloaded = 0
             with open(tmp_mp4, "wb") as f:
                 for chunk in dl.iter_content(chunk_size=2 * 1024 * 1024):
+                    _check_cancel(job_id)
                     if chunk:
                         f.write(chunk)
                         downloaded += len(chunk)
@@ -377,6 +415,7 @@ def _worker(job_id: str, req: JobRequest):
                                 stage=f"⬇️ Đang tải video: {int(ratio * 100)}% ({dl_mb}/{total_mb} MB)",
                             )
 
+        _check_cancel(job_id)
         mp4_mb = round(os.path.getsize(tmp_mp4) / (1024 * 1024), 1)
         duration = _get_duration(tmp_mp4) or est_dur
 
@@ -389,11 +428,11 @@ def _worker(job_id: str, req: JobRequest):
             chunk_sec = duration
 
         # 2. Tách & cắt từng phần bằng ffmpeg (40% -> 82%)
-        # Ghi stderr ra file để tránh pipe deadlock với video dài 4+ tiếng
         part_files = []
         err_log_path = os.path.join(work_dir, "ffmpeg.err")
 
         for idx in range(num_parts):
+            _check_cancel(job_id)
             start_sec = idx * chunk_sec
             is_last = (idx == num_parts - 1)
             part_dur = max(1.0, (duration - start_sec) if is_last else chunk_sec) if duration > 0 else 0.0
@@ -427,7 +466,11 @@ def _worker(job_id: str, req: JobRequest):
                 proc = subprocess.Popen(
                     cmd, stdout=subprocess.PIPE, stderr=err_f, text=True, bufsize=1
                 )
+                ctrl["proc"] = proc
                 for line in proc.stdout:
+                    if ctrl["cancel"].is_set():
+                        _kill_job_proc(job_id)
+                        raise JobCancelled("Đã huỷ tiến trình theo yêu cầu.")
                     line = line.strip()
                     if line.startswith("out_time_us=") or line.startswith("out_time_ms="):
                         val = line.split("=", 1)[1]
@@ -439,7 +482,9 @@ def _worker(job_id: str, req: JobRequest):
                                 stage=f"⚙️ Đang tách MP3{part_label}: {int(ratio * 100)}%",
                             )
                 proc.wait()
+                ctrl["proc"] = None
 
+            _check_cancel(job_id)
             if proc.returncode != 0:
                 err_txt = ""
                 if os.path.exists(err_log_path):
@@ -463,12 +508,13 @@ def _worker(job_id: str, req: JobRequest):
         # 3. Upload từng phần MP3 lên Drive (82% -> 99%)
         results = []
         for i, pf in enumerate(part_files):
+            _check_cancel(job_id)
             p_txt = f" (Phần {i + 1}/{len(part_files)})" if len(part_files) > 1 else ""
             job.update(
                 pct=round(82 + (i / len(part_files)) * 17),
                 stage=f"☁️ Đang lưu {pf['name']} ({pf['mb']} MB){p_txt} lên Drive...",
             )
-            new_id = _resumable_upload(token, pf["path"], pf["name"], parents, job, i, len(part_files))
+            new_id = _resumable_upload(token, pf["path"], pf["name"], parents, job, i, len(part_files), job_id)
             if req.public_share:
                 _share_public(token, new_id)
 
@@ -494,9 +540,12 @@ def _worker(job_id: str, req: JobRequest):
                 "parts": results,
             },
         )
+    except JobCancelled as ce:
+        job.update(done=True, cancelled=True, error=str(ce), stage="⏹️ Đã huỷ tiến trình.")
     except Exception as e:
         job.update(done=True, error=str(e))
     finally:
+        _kill_job_proc(job_id)
         if acquired:
             JOB_SEMAPHORE.release()
         shutil.rmtree(work_dir, ignore_errors=True)
@@ -510,11 +559,13 @@ def _verify_api_key(x_api_key: Optional[str]):
 @app.get("/")
 @app.get("/health")
 def health():
+    active = sum(1 for j in JOBS.values() if not j.get("done"))
     return {
         "ok": True,
         "service": "meetflow-mp3-engine",
-        "version": "2.0",
+        "version": "2.2",
         "max_concurrent": MAX_CONCURRENT_JOBS,
+        "active_jobs": active,
     }
 
 
@@ -527,10 +578,12 @@ def start_job(req: JobRequest, x_api_key: Optional[str] = Header(default=None)):
         "pct": 1,
         "stage": "🚀 Đang khởi tạo...",
         "done": False,
+        "cancelled": False,
         "error": None,
         "result": None,
         "created_at": time.time(),
     }
+    JOB_CONTROLS[job_id] = {"cancel": threading.Event(), "proc": None}
     t = threading.Thread(target=_worker, args=(job_id, req), daemon=True)
     t.start()
     return {"ok": True, "job_id": job_id}
@@ -543,3 +596,29 @@ def get_job(job_id: str, x_api_key: Optional[str] = Header(default=None)):
     if not job:
         return {"done": True, "error": "Không tìm thấy tiến trình (có thể server vừa khởi động lại)."}
     return {k: v for k, v in job.items() if k != "created_at"}
+
+
+@app.post("/jobs/{job_id}/cancel")
+def cancel_job(job_id: str):
+    ctrl = JOB_CONTROLS.get(job_id)
+    job = JOBS.get(job_id)
+    if ctrl:
+        ctrl["cancel"].set()
+        _kill_job_proc(job_id)
+    if job and not job.get("done"):
+        job.update(cancelled=True, stage="⏹️ Đang huỷ tiến trình...")
+    return {"ok": True, "cancelled": True}
+
+
+@app.post("/jobs/cancel-all")
+def cancel_all_jobs(x_api_key: Optional[str] = Header(default=None)):
+    _verify_api_key(x_api_key)
+    count = 0
+    for jid, ctrl in list(JOB_CONTROLS.items()):
+        job = JOBS.get(jid)
+        if job and not job.get("done"):
+            ctrl["cancel"].set()
+            _kill_job_proc(jid)
+            job.update(cancelled=True, stage="⏹️ Đã dọn hàng đợi.")
+            count += 1
+    return {"ok": True, "cancelled_count": count}
