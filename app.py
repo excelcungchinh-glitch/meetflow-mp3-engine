@@ -262,7 +262,12 @@ def _worker(job_id: str, req: JobRequest):
         if meta_resp.status_code == 401:
             raise RuntimeError("Phiên đăng nhập Google Drive đã hết hạn. Hãy F5 lại trang Web App.")
         if not meta_resp.ok:
-            raise RuntimeError(f"Không đọc được file trên Drive (mã {meta_resp.status_code}). Kiểm tra quyền xem file.")
+            err_msg = ""
+            try:
+                err_msg = meta_resp.json().get("error", {}).get("message", "")
+            except Exception:
+                err_msg = meta_resp.text[:200]
+            raise RuntimeError(f"Không đọc được file trên Drive (mã {meta_resp.status_code}): {err_msg or 'Kiểm tra quyền xem file.'}")
 
         meta = meta_resp.json()
         orig_name = meta["name"]
